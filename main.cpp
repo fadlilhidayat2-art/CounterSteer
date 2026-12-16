@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <cstring>
 
-MYMOD(net.user.countersteer, CounterSteer, 2.0, User)
+MYMOD(net.user.countersteer, CounterSteer, 2.1, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "CounterSteer", __VA_ARGS__)
@@ -147,20 +147,26 @@ static void ProcessControlInputs_h(void* self, unsigned char pad) {
     }
 }
 
+#define CFG_DIR "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/configs"
+
 ON_MOD_LOAD() {
+    // tulis ini + log paling awal, supaya ketahuan plugin termuat atau tidak
+    mkdir(CFG_DIR, 0775);
+    snprintf(iniPath, sizeof(iniPath), "%s/CounterSteerCarX.ini", CFG_DIR);
+    snprintf(logPath, sizeof(logPath), "%s/CounterSteer.log", CFG_DIR);
+    remove(logPath);
+    Log("plugin v2.1 dimuat");
+    LoadConfig();
+
     void* game = dlopen("libGTASA.so", RTLD_NOW);
-    if (!game) { LOGI("libGTASA.so tidak ketemu"); return; }
+    if (!game) { Log("libGTASA.so tidak ketemu"); return; }
 
     FindPlayerVehicle = (void*(*)(int, bool))dlsym(game, "_Z17FindPlayerVehicleib");
     timeStep = (float*)dlsym(game, "_ZN6CTimer13ms_fTimeStepE");
     void* target = dlsym(game, "_ZN11CAutomobile20ProcessControlInputsEh");
-    if (!FindPlayerVehicle || !timeStep || !target) { LOGI("Simbol tidak ketemu"); return; }
+    if (!FindPlayerVehicle || !timeStep || !target) { Log("Simbol tidak ketemu"); return; }
 
-    snprintf(iniPath, sizeof(iniPath), "%s/CounterSteerCarX.ini", aml->GetConfigPath());
-    snprintf(logPath, sizeof(logPath), "%s/CounterSteer.log", aml->GetConfigPath());
-    remove(logPath);
-    LoadConfig();
     aml->Hook(target, (void*)ProcessControlInputs_h, (void**)&ProcessControlInputs_o);
     LOGI("aktif");
-    Log("plugin v2.0 termuat, hook terpasang");
+    Log("plugin v2.1 aktif, hook terpasang");
 }
