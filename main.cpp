@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <cstring>
 
-MYMOD(net.user.countersteer, CounterSteer, 1.0, User)
+MYMOD(net.user.countersteer, CounterSteer, 2.0, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "CounterSteer", __VA_ARGS__)
@@ -19,33 +19,47 @@ constexpr int OFF_STEER  = 0x600;  // float sudut setir (radian, + = kiri)
 
 struct Config {
     int   enabled  = 1;
-    float strength = 0.8f;   // 0..1.5
-    float maxAngle = 40.0f;  // derajat
-    float deadZone = 4.0f;   // derajat
-    float minSpeed = 20.0f;  // km/jam
-    float smooth   = 8.0f;   // makin besar makin responsif
+    float strength = 1.0f;   // 0..1.5
+    float maxAngle = 55.0f;  // derajat
+    float inputScale = 1.2f; // kekuatan input setir pemain
+    float steerSpeed = 10.0f;// kecepatan putaran setir
+    float stability  = 0.15f;// peredam biar tidak gampang muter
+    float deadZone = 1.0f;   // derajat
+    float minSpeed = 10.0f;  // km/jam
+    float smooth   = 14.0f;   // makin besar makin responsif
     int   invert   = 0;
 } cfg;
 
 static char   iniPath[512];
+static char   logPath[512];
 static time_t iniTime = 0;
 static float  assist  = 0.0f;
+static float  input   = 0.0f;
+static float  prevX = 0.0f, prevY = 0.0f, yawRate = 0.0f;
 static void*  lastCar = nullptr;
 
 static void*  (*FindPlayerVehicle)(int, bool);
 static float* timeStep;
+
+static void Log(const char* text) {
+    FILE* f = fopen(logPath, "a");
+    if (!f) return;
+    fprintf(f, "%s\n", text);
+    fclose(f);
+}
 
 static void SaveDefault() {
     FILE* f = fopen(iniPath, "w");
     if (!f) return;
     fprintf(f,
         "Enabled=1\n"
-        "; kekuatan bantuan (0.0 - 1.5)\nStrength=0.8\n"
-        "; sudut roda maksimal (derajat)\nMaxAngle=40\n"
-        "; selip di bawah ini diabaikan (derajat)\nDeadZone=4\n"
-        "; kecepatan minimal (km/jam)\nMinSpeed=20\n"
-        "; kehalusan, makin besar makin cepat\nSmooth=8\n"
-        "; isi 1 kalau arah roda terbalik\nInvert=0\n");
+        "; counter steer otomatis (0.0 - 1.5)\nStrength=1.0\n"
+        "; sudut roda maksimal (derajat)\nMaxAngle=55\n"
+        "; kekuatan setir pemain\nInputScale=1.2\n"
+        "; kecepatan putaran setir\nSteerSpeed=10\n"
+        "; anti muter, 0 = mati\nStability=0.15\n"
+        "DeadZone=1\nMinSpeed=10\nSmooth=14\n"
+        "; isi 1 kalau arah counter steer terbalik\nInvert=0\n");
     fclose(f);
 }
 
@@ -64,7 +78,10 @@ static void LoadConfig() {
         if (sscanf(line, " %31[A-Za-z] = %f", key, &v) != 2 || !std::isfinite(v)) continue;
         if      (!strcmp(key, "Enabled"))  cfg.enabled  = (int)v;
         else if (!strcmp(key, "Strength")) cfg.strength = Clamp(v, 0, 1.5f);
-        else if (!strcmp(key, "MaxAngle")) cfg.maxAngle = Clamp(v, 0, 60);
+        else if (!strcmp(key, "MaxAngle")) cfg.maxAngle = Clamp(v, 10, 70);
+        else if (!strcmp(key, "InputScale")) cfg.inputScale = Clamp(v, 0.5f, 2);
+        else if (!strcmp(key, "SteerSpeed")) cfg.steerSpeed = Clamp(v, 1, 50);
+        else if (!strcmp(key, "Stability"))  cfg.stability  = Clamp(v, 0, 0.5f);
         else if (!strcmp(key, "DeadZone")) cfg.deadZone = Clamp(v, 0, 45);
         else if (!strcmp(key, "MinSpeed")) cfg.minSpeed = Clamp(v, 0, 200);
         else if (!strcmp(key, "Smooth"))   cfg.smooth   = Clamp(v, 1, 50);
@@ -80,7 +97,7 @@ static void ProcessControlInputs_h(void* self, unsigned char pad) {
 
     static int frame = 0;
     if (++frame >= 120) { frame = 0; LoadConfig(); }
-    if (self != lastCar) { lastCar = self; assist = 0.0f; }
+    if (self != lastCar) { lastCar = self; assist = input = yawRate = prevX = prevY = 0.0f; }
     if (!cfg.enabled) { assist = 0.0f; return; }
 
     char* car = (char*)self;
@@ -93,6 +110,14 @@ static void ProcessControlInputs_h(void* self, unsigned char pad) {
 
     const float D2R = 0.01745329f;
     float target = 0.0f;
+    float dt = Clamp(*timeStep / 50.0f, 0.0f, 0.1f);
+
+    // kecepatan putar mobil (+ = ke kiri)
+    if (dt > 0.0f && (prevX != 0.0f || prevY != 0.0f)) {
+        float yaw = std::atan2(prevX*m[5] - prevY*m[4], prevX*m[4] + prevY*m[5]) / dt;
+        yawRate += (yaw - yawRate) * 0.3f;
+    }
+    prevX = m[4]; prevY = m[5];
     if (kmh >= cfg.minSpeed && fwd > 0.0f) {          // tidak aktif saat mundur
         float slip = std::atan2(side, fwd);
         float mag  = std::fabs(slip) - cfg.deadZone * D2R;
@@ -100,15 +125,26 @@ static void ProcessControlInputs_h(void* self, unsigned char pad) {
             // velocity ke kanan -> roda diarahkan ke kanan (negatif)
             target = -std::copysign(mag, slip) * cfg.strength;
             if (cfg.invert) target = -target;
+            target -= yawRate * cfg.stability;
         }
     }
 
-    float dt = Clamp(*timeStep / 50.0f, 0.0f, 0.1f);
     assist += (target - assist) * (1.0f - std::exp(-cfg.smooth * dt));
 
     float* steer = (float*)(car + OFF_STEER);
-    float limit  = std::fmax(std::fabs(*steer), cfg.maxAngle * D2R);
-    *steer = Clamp(*steer + assist, -limit, limit);
+    float before = *steer;
+    input += (before * cfg.inputScale - input) * (1.0f - std::exp(-cfg.steerSpeed * dt));
+    float limit = cfg.maxAngle * D2R;
+    if (kmh >= cfg.minSpeed && fwd > 0.0f) *steer = Clamp(input + assist, -limit, limit);
+
+    static int tick = 0;
+    if (++tick >= 60 && kmh > 10.0f) {
+        tick = 0;
+        char t[160];
+        snprintf(t, sizeof(t), "kmh=%.0f selip=%.1f setir_asli=%.1f setir_baru=%.1f",
+                 kmh, std::atan2(side, fwd) / D2R, before / D2R, *steer / D2R);
+        Log(t);
+    }
 }
 
 ON_MOD_LOAD() {
@@ -120,8 +156,11 @@ ON_MOD_LOAD() {
     void* target = dlsym(game, "_ZN11CAutomobile20ProcessControlInputsEh");
     if (!FindPlayerVehicle || !timeStep || !target) { LOGI("Simbol tidak ketemu"); return; }
 
-    snprintf(iniPath, sizeof(iniPath), "%s/CounterSteer.ini", aml->GetConfigPath());
+    snprintf(iniPath, sizeof(iniPath), "%s/CounterSteerCarX.ini", aml->GetConfigPath());
+    snprintf(logPath, sizeof(logPath), "%s/CounterSteer.log", aml->GetConfigPath());
+    remove(logPath);
     LoadConfig();
     aml->Hook(target, (void*)ProcessControlInputs_h, (void**)&ProcessControlInputs_o);
     LOGI("aktif");
+    Log("plugin v2.0 termuat, hook terpasang");
 }
